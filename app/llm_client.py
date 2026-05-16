@@ -203,6 +203,64 @@ class OllamaProvider(LLMProvider):
             return response.json().get("response", "No response generated")
         else:
             raise ValueError(f"Ollama API error: {response.status_code}")
+
+
+class OpencodeProvider(LLMProvider):
+    """Opencode.ai provider for minimax and other models"""
+
+    def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, model: Optional[str] = None):
+        import requests
+
+        self.requests = requests
+        self.api_key = api_key or settings.opencode_api_key
+        self.base_url = base_url or settings.opencode_base_url
+        self.model = model or settings.opencode_model
+        if not self.api_key:
+            raise ValueError("Opencode API key not provided")
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+
+    def generate_fix_suggestion(self, issue_description: str, code_context: Optional[str] = None) -> str:
+        prompt = OpenAIProvider._build_prompt(issue_description, code_context)
+        payload = {
+            "model": self.model,
+            "prompt": prompt,
+            "max_tokens": 1500,
+            "temperature": 0.7,
+        }
+
+        resp = self.requests.post(f"{self.base_url}/v1/generate", json=payload, headers=self._headers())
+        if resp.status_code == 200:
+            data = resp.json()
+            # Try common response fields
+            return data.get("text") or data.get("response") or data.get("output", "No response generated")
+        else:
+            raise ValueError(f"Opencode API error: {resp.status_code} {resp.text}")
+
+    def generate_analysis(self, issue_text: str) -> Dict[str, Any]:
+        prompt = f"""Analyze the following GitHub issue and provide a JSON response with:\n1. summary: brief summary of the issue\n2. root_cause: identified root cause\n3. severity: severity level (low, medium, high, critical)\n4. affected_areas: list of code areas that might be affected\n5. suggested_approach: approach to fix the issue\n\nIssue:\n{issue_text}\n\nRespond with valid JSON only."""
+
+        payload = {
+            "model": self.model,
+            "prompt": prompt,
+            "max_tokens": 1000,
+            "temperature": 0.5,
+        }
+
+        resp = self.requests.post(f"{self.base_url}/v1/generate", json=payload, headers=self._headers())
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+                text = data.get("text") or data.get("response") or data.get("output", "{}")
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"error": "Failed to parse analysis response"}
+        else:
+            raise ValueError(f"Opencode API error: {resp.status_code} {resp.text}")
     
     def generate_analysis(self, issue_text: str) -> Dict[str, Any]:
         """Analyze issue and return structured analysis"""
@@ -252,6 +310,8 @@ class LLMClient:
             return AnthropicProvider()
         elif self.provider_name == "ollama":
             return OllamaProvider()
+        elif self.provider_name in ("opencode", "opencode.ai"):
+            return OpencodeProvider()
         else:
             raise ValueError(f"Unknown LLM provider: {self.provider_name}")
     

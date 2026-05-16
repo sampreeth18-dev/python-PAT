@@ -62,6 +62,16 @@ async def health_check():
     }
 
 
+@app.get("/api/debug/token", tags=["Debug"])
+async def debug_token():
+    """Debug endpoint returning masked token info (no secret disclosure)"""
+    try:
+        token_len = len(settings.github_token) if settings.github_token else 0
+        return {"github_token_length": token_len, "llm_provider": settings.llm_provider}
+    except Exception:
+        return {"github_token_length": 0, "llm_provider": settings.llm_provider}
+
+
 # GitHub Repository Endpoints
 @app.post("/api/repositories/info", tags=["Repository"])
 async def get_repository_info(request: RepositoryInfoRequest):
