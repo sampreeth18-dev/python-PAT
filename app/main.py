@@ -8,6 +8,7 @@ import logging
 from app.config import settings
 from app.github_client import GitHubClient
 from app.llm_client import LLMClient
+import re
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -50,6 +51,13 @@ class IssueAnalysisResponse(BaseModel):
 class RepositoryInfoRequest(BaseModel):
     """Request model for repository information"""
     repo_name: str
+
+
+class AnalyzeErrorRequest(BaseModel):
+    """Request model for analyzing an error string and fetching relevant files"""
+    repo_name: str
+    error_text: str
+    context_lines: Optional[int] = 8
 
 
 # Health Check Endpoint
@@ -233,6 +241,119 @@ async def analyze_custom_issue(issue_text: str, code_context: Optional[str] = No
         }
     except Exception as e:
         logger.error(f"Error analyzing custom issue: {str(e)}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/analyze/error", tags=["Analysis"])
+async def analyze_error(request: AnalyzeErrorRequest):
+    """Analyze a short error string, locate candidate files, and return LLM suggestions."""
+    try:
+        repo_name = request.repo_name
+        error_text = request.error_text
+        context_lines = request.context_lines or 8
+
+        github_client = GitHubClient()
+
+        # 1) Try to extract filename and line from the error_text
+        # filename patterns: words with extension (e.g., Foo.java, src/main.py)
+        file_pattern = re.search(r"([\w\-./\\]+\.[a-zA-Z0-9_]+)", error_text)
+        line_pattern = re.search(r"line\s*(\d+)|:(\d+)\b", error_text, re.IGNORECASE)
+
+        target_files: List[str] = []
+        target_line = None
+
+        if file_pattern:
+            extracted = file_pattern.group(1)
+            # if path-like (contains / or \\), try direct fetch, else search by basename
+            if "/" in extracted or "\\" in extracted:
+                candidate = extracted.replace('\\', '/')
+                try:
+                    # confirm exists
+                    _ = github_client.get_file_content(repo_name, candidate)
+                    target_files = [candidate]
+                except Exception:
+                    # fallback to searching by basename
+                    basename = candidate.split("/")[-1]
+                    target_files = github_client.find_files_by_basename(repo_name, basename)
+            else:
+                basename = extracted
+                target_files = github_client.find_files_by_basename(repo_name, basename)
+
+        if line_pattern:
+            # line_pattern groups: either group1 or group2
+            g1 = line_pattern.group(1)
+            g2 = line_pattern.group(2)
+            ln = g1 if g1 else g2
+            try:
+                target_line = int(ln)
+            except Exception:
+                target_line = None
+
+        # If no file found, try a heuristic: search by basename tokens in error_text
+        if not target_files:
+            # extract tokens ending with typical extensions
+            candidate_names = re.findall(r"[\w\-]+\.(py|java|js|ts|go|c|cpp|cs|kt|swift)", error_text, re.IGNORECASE)
+            if candidate_names:
+                for name in candidate_names:
+                    matches = github_client.find_files_by_basename(repo_name, name)
+                    target_files.extend(matches)
+
+        # If still empty and we have a line number, find files with that many lines
+        if not target_files and target_line:
+            all_paths = github_client.get_all_file_paths(repo_name)
+            # limit search to common code extensions
+            code_exts = ('.py', '.java', '.js', '.ts', '.go', '.c', '.cpp', '.cs', '.kt', '.swift')
+            for p in all_paths:
+                if p.lower().endswith(code_exts):
+                    try:
+                        content = github_client.get_file_content(repo_name, p)
+                        if len(content.splitlines()) >= target_line:
+                            target_files.append(p)
+                    except Exception:
+                        continue
+
+        # If still empty, as last resort use a small sample of project files (first 3)
+        if not target_files:
+            all_paths = github_client.get_all_file_paths(repo_name)
+            # pick first few code files
+            code_files = [p for p in all_paths if p.lower().endswith(('.py','.java','.js','.ts','.go','.c','.cpp','.cs'))]
+            target_files = code_files[:3]
+
+        # Fetch snippets for target files
+        snippets = []
+        for p in target_files:
+            try:
+                if target_line:
+                    snippet = github_client.get_file_snippet(repo_name, p, target_line, context=context_lines)
+                else:
+                    # return top of file if no line info
+                    content = github_client.get_file_content(repo_name, p)
+                    snippet = {"path": p, "line": 1, "start": 1, "end": min(len(content.splitlines()), context_lines), "snippet": "\n".join(content.splitlines()[:context_lines]), "total_lines": len(content.splitlines())}
+                snippets.append(snippet)
+            except Exception as e:
+                logger.warning(f"Failed to fetch snippet for {p}: {e}")
+
+        # Build code_context for LLM: include file path headers and snippets
+        code_context_parts = []
+        for s in snippets:
+            code_context_parts.append(f"--- FILE: {s['path']} (lines {s['start']}-{s['end']} of {s.get('total_lines')}) ---\n{s['snippet']}")
+        code_context = "\n\n".join(code_context_parts)
+
+        # Compose prompt and call LLM
+        llm_client = LLMClient()
+        prompt_issue = f"Error reported: {error_text}\n\nPlease analyze the provided code snippets and suggest a fix, root cause, and minimal code change where applicable.\n\nFiles:\n{', '.join([s['path'] for s in snippets])}\n"
+        fix_suggestion = llm_client.generate_fix_suggestion(prompt_issue, code_context)
+
+        return {
+            "repository": repo_name,
+            "matched_files": [s['path'] for s in snippets],
+            "line": target_line,
+            "snippets": snippets,
+            "fix_suggestion": fix_suggestion,
+            "llm_provider": settings.llm_provider
+        }
+    except Exception as e:
+        logger.error(f"Error in analyze_error: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
 
 

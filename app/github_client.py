@@ -3,6 +3,8 @@ from typing import List, Optional, Dict, Any
 from github import Github, GithubException
 from github.Issue import Issue
 from app.config import settings
+import base64
+import re
 
 
 class GitHubClient:
@@ -159,3 +161,45 @@ class GitHubClient:
             return content.decoded_content.decode('utf-8')
         except GithubException as e:
             raise ValueError(f"Failed to fetch file content: {e}")
+
+    def get_all_file_paths(self, repo_name: str) -> List[str]:
+        """Return a list of all file paths in the repository (recursive).
+
+        Uses the Git trees API to enumerate all blobs on the default branch.
+        """
+        try:
+            repo = self.get_repository(repo_name)
+            branch = repo.default_branch or "main"
+            tree = repo.get_git_tree(branch, recursive=True).tree
+            paths = [item.path for item in tree if item.type == "blob"]
+            return paths
+        except GithubException as e:
+            raise ValueError(f"Failed to fetch repository tree: {e}")
+
+    def get_file_snippet(self, repo_name: str, file_path: str, line: int, context: int = 8) -> Dict[str, Any]:
+        """Return a snippet of the file around `line` (1-based) with context lines.
+
+        Returns dict: { 'path': file_path, 'line': line, 'start': s, 'end': e, 'snippet': str }
+        """
+        try:
+            content = self.get_file_content(repo_name, file_path)
+            lines = content.splitlines()
+            total = len(lines)
+            if line < 1:
+                line = 1
+            start = max(1, line - context)
+            end = min(total, line + context)
+            # extract (1-based indexing)
+            snippet = "\n".join(lines[start - 1 : end])
+            return {"path": file_path, "line": line, "start": start, "end": end, "snippet": snippet, "total_lines": total}
+        except Exception as e:
+            raise ValueError(f"Failed to fetch snippet: {e}")
+
+    def find_files_by_basename(self, repo_name: str, basename: str) -> List[str]:
+        """Return list of file paths whose basename matches the provided basename (case-insensitive)."""
+        try:
+            paths = self.get_all_file_paths(repo_name)
+            matches = [p for p in paths if p.split("/")[-1].lower() == basename.lower()]
+            return matches
+        except Exception as e:
+            raise ValueError(f"Failed to search files: {e}")
