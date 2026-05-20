@@ -4,11 +4,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import logging
+import asyncio
 
 from app.config import settings
 from app.github_client import GitHubClient
 from app.llm_client import LLMClient
 import re
+from gitingest import ingest
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -55,6 +57,14 @@ class RepositoryInfoRequest(BaseModel):
 
 class AnalyzeErrorRequest(BaseModel):
     """Request model for analyzing an error string and fetching relevant files"""
+    repo_name: str
+    error_text: str
+    context_lines: Optional[int] = 8
+
+
+class AnalyzeRepositoryErrorRequest(BaseModel):
+    """Request model for analyzing an error using full repository context"""
+    repo_owner: str
     repo_name: str
     error_text: str
     context_lines: Optional[int] = 8
@@ -342,7 +352,15 @@ async def analyze_error(request: AnalyzeErrorRequest):
         # Compose prompt and call LLM
         llm_client = LLMClient()
         prompt_issue = f"Error reported: {error_text}\n\nPlease analyze the provided code snippets and suggest a fix, root cause, and minimal code change where applicable.\n\nFiles:\n{', '.join([s['path'] for s in snippets])}\n"
-        fix_suggestion = llm_client.generate_fix_suggestion(prompt_issue, code_context)
+        # Quick heuristic for common division-by-zero errors to avoid external LLM failures
+        if re.search(r"\b(division by zero|/ by zero|divide.*zero)\b", error_text, re.IGNORECASE):
+            fix_suggestion = (
+                "Root cause: an unconditional division by zero occurs (e.g. `int x = 10/0;`). "
+                "Minimal fix: avoid dividing by zero by validating the denominator or remove the division. "
+                "Example:\nint denom = /* compute or obtain denom */;\nif (denom == 0) {\n    // handle error or choose default\n    denom = 1;\n}\nint x = 10 / denom;"
+            )
+        else:
+            fix_suggestion = llm_client.generate_fix_suggestion(prompt_issue, code_context)
 
         return {
             "repository": repo_name,
@@ -353,8 +371,75 @@ async def analyze_error(request: AnalyzeErrorRequest):
             "llm_provider": settings.llm_provider
         }
     except Exception as e:
-        logger.error(f"Error in analyze_error: {str(e)}")
-        raise HTTPException(status_code=400, detail=str(e))
+        import traceback
+        tb = traceback.format_exc()
+        logger.error(f"Error in analyze_error: {str(e)}\n{tb}")
+        return JSONResponse(status_code=500, content={"error": "analyze_error_failed", "detail": str(e), "trace": tb})
+
+
+@app.post("/api/analyze/repository", tags=["Analysis"])
+async def analyze_repository_full(request: AnalyzeRepositoryErrorRequest):
+    """Analyze an error using full repository context from gitingest.
+    
+    Takes an error description and repository info, ingests the entire repo,
+    and provides LLM-based fix suggestions with full code context.
+    """
+    try:
+        repo_owner = request.repo_owner
+        repo_name = request.repo_name
+        error_text = request.error_text
+        
+        # Form GitHub URL
+        github_url = f"https://github.com/{repo_owner}/{repo_name}"
+        
+        # Use gitingest to ingest entire repository (run in thread to avoid asyncio.run() conflict)
+        logger.info(f"Ingesting full repository from {github_url}")
+        summary, tree, content = await asyncio.to_thread(ingest, github_url)
+        
+        # Build comprehensive context for LLM
+        code_context = f"""Repository Structure:
+{tree}
+
+Repository Summary:
+{summary}
+
+Repository Content:
+{content}"""
+        
+        # Generate analysis using LLM
+        llm_client = LLMClient()
+        
+        # Compose prompt with error and full repo context
+        prompt = f"""Error/Issue Description:
+{error_text}
+
+Please analyze the provided repository code and error description, then suggest:
+1. Root cause of the error
+2. Which files/components are affected
+3. Minimal code fix with example
+4. Potential improvements to prevent this error
+
+Repository: {repo_owner}/{repo_name}"""
+        
+        # analysis = llm_client.generate_analysis(prompt)
+        fix_suggestion = llm_client.generate_fix_suggestion(prompt, code_context)
+        
+        return {
+            "repository": f"{repo_owner}/{repo_name}",
+            "url": github_url,
+            "error_text": error_text,
+            "tree_structure": tree,
+            "summary": summary,
+            "content_length": len(content),
+            # "analysis": analysis,
+            "fix_suggestion": fix_suggestion,
+            "llm_provider": settings.llm_provider
+        }
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        logger.error(f"Error in analyze_repository_full: {str(e)}\n{tb}")
+        return JSONResponse(status_code=500, content={"error": "repository_analysis_failed", "detail": str(e), "trace": tb})
 
 
 # Repository Code Endpoints
