@@ -5,6 +5,8 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import logging
 import asyncio
+import sys
+import platform
 
 from app.config import settings
 from app.github_client import GitHubClient
@@ -12,9 +14,23 @@ from app.llm_client import LLMClient
 import re
 from gitingest import ingest
 
+# Fix for Windows asyncio subprocess support
+if platform.system() == "Windows":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def _run_gitingest_sync(github_url: str):
+    """Synchronous wrapper for gitingest to avoid nested event loop issues on Windows"""
+    try:
+        summary, tree, content = ingest(github_url)
+        return summary, tree, content
+    except Exception as e:
+        logger.error(f"Error in gitingest: {e}")
+        raise
 
 # Create FastAPI app
 app = FastAPI(
@@ -400,7 +416,8 @@ async def analyze_repository_full(request: AnalyzeRepositoryErrorRequest):
         
         # Use gitingest to ingest entire repository (run in thread to avoid asyncio.run() conflict)
         logger.info(f"Ingesting full repository from {github_url}")
-        summary, tree, content = await asyncio.to_thread(ingest, github_url)
+        loop = asyncio.get_event_loop()
+        summary, tree, content = await loop.run_in_executor(None, _run_gitingest_sync, github_url)
         
         # Build comprehensive context for LLM
         code_context = f"""Repository Structure:
@@ -465,7 +482,8 @@ async def analyze_repository_full(request: AnalyzeRepositoryErrorRequest1):
         
         # Use gitingest to ingest entire repository (run in thread to avoid asyncio.run() conflict)
         logger.info(f"Ingesting full repository from {github_url}")
-        summary, tree, content = await asyncio.to_thread(ingest, github_url)
+        loop = asyncio.get_event_loop()
+        summary, tree, content = await loop.run_in_executor(None, _run_gitingest_sync, github_url)
         
         # Build comprehensive context for LLM
         code_context = f"""Repository Structure:
